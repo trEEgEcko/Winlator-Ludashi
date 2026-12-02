@@ -1,0 +1,147 @@
+name: Build TFD (hidden output)
+
+# Public repo: free Actions minutes, but logs are public. So:
+#  - the APK is never uploaded as an artifact
+#  - it goes to a PRIVATE repo's release (only you can see it)
+#  - Gradle output is kept off the public log; on failure the full log is
+#    uploaded to the private release instead.
+#
+# Secrets (repo Settings -> Secrets and variables -> Actions):
+#   PRIVATE_REPO         owner/name of a private repo, e.g. trEEgEcko/tfd-builds
+#   PRIVATE_REPO_TOKEN   PAT with access to that repo (classic: "repo" scope)
+#   APK_PASSPHRASE       any strong password (protects the signing key + is its password)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tfd-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Apply TFD patch
+        run: |
+          set -e
+          if [ -f tfd-patch.zip ]; then
+            unzip -o -q tfd-patch.zip -d .
+            rm -f app/src/main/res/mipmap-anydpi-v26/ic_launcher_foreground.xml
+            echo "TFD patch applied"
+          else
+            echo "::error::tfd-patch.zip not found in repo root"; exit 1
+          fi
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+          cache: gradle
+
+      - name: Mask secrets
+        run: |
+          echo "::add-mask::${{ secrets.APK_PASSPHRASE }}"
+          echo "::add-mask::${{ secrets.PRIVATE_REPO_TOKEN }}"
+
+      - name: Restore or create signing key (kept encrypted in the private repo)
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
+          APK_PASSPHRASE: ${{ secrets.APK_PASSPHRASE }}
+        run: |
+          set -e
+          [ -n "$PRIVATE_REPO" ] && [ -n "$GH_TOKEN" ] && [ -n "$APK_PASSPHRASE" ] || { echo "::error::Missing PRIVATE_REPO / PRIVATE_REPO_TOKEN / APK_PASSPHRASE secret"; exit 1; }
+          KS="$RUNNER_TEMP/tfd.jks"
+          if gh release download keystore --repo "$PRIVATE_REPO" --pattern keystore.jks.gpg --dir "$RUNNER_TEMP" --clobber >/dev/null 2>&1; then
+            gpg --batch --yes --quiet --pinentry-mode loopback --passphrase "$APK_PASSPHRASE" -o "$KS" -d "$RUNNER_TEMP/keystore.jks.gpg"
+          else
+            keytool -genkeypair -keystore "$KS" -storepass "$APK_PASSPHRASE" -keypass "$APK_PASSPHRASE" \
+              -alias tfd -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=TFD, O=treegecko, C=PH" >/dev/null 2>&1
+            gpg --batch --yes --quiet --pinentry-mode loopback --symmetric --cipher-algo AES256 \
+              --passphrase "$APK_PASSPHRASE" -o "$RUNNER_TEMP/keystore.jks.gpg" "$KS"
+            gh release create keystore "$RUNNER_TEMP/keystore.jks.gpg" --repo "$PRIVATE_REPO" \
+              --title keystore --notes "encrypted signing key - do not delete" >/dev/null
+          fi
+          {
+            echo "TFD_KEYSTORE_PATH=$KS"
+            echo "TFD_KEYSTORE_PASSWORD=$APK_PASSPHRASE"
+            echo "TFD_KEY_ALIAS=tfd"
+          } >> "$GITHUB_ENV"
+
+      - name: Cache native shader tools
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/ludashi-ci-tools
+          key: native-tools-${{ runner.os }}-${{ hashFiles('.github/scripts/prepare-native-tools.sh') }}
+      - name: Prepare native tools
+        run: bash .github/scripts/prepare-native-tools.sh >/dev/null
+
+      - name: Bundle Khronos Vulkan validation layer
+        run: |
+          set -euo pipefail
+          VVL_VERSION="1.4.357.0"
+          VVL_SHA256="daaeac9291167a2d5257a8a0f7c0a86e56d0821d0211af661710fe68c8040ffa"
+          VVL_ARCHIVE="$RUNNER_TEMP/android-binaries-$VVL_VERSION.tar.gz"
+          VVL_DIR="$RUNNER_TEMP/vulkan-validation-layers"
+          curl --retry 3 -fsSL "https://github.com/KhronosGroup/Vulkan-ValidationLayers/releases/download/vulkan-sdk-$VVL_VERSION/android-binaries-$VVL_VERSION.tar.gz" -o "$VVL_ARCHIVE"
+          echo "$VVL_SHA256  $VVL_ARCHIVE" | sha256sum -c - >/dev/null
+          mkdir -p "$VVL_DIR"
+          tar -xzf "$VVL_ARCHIVE" -C "$VVL_DIR"
+          LAYER="$(find "$VVL_DIR" -type f -path '*/arm64-v8a/libVkLayer_khronos_validation.so' -print -quit)"
+          test -n "$LAYER"
+          mkdir -p app/src/main/jniLibs/arm64-v8a
+          cp "$LAYER" app/src/main/jniLibs/arm64-v8a/libVkLayer_khronos_validation.so
+
+      - name: Install Rust Android target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+
+      - name: Download verified Gradle distribution
+        run: bash .github/scripts/prepare-gradle.sh >/dev/null
+
+      - name: Build release APK (quiet)
+        id: build
+        continue-on-error: true
+        run: |
+          set +e
+          bash gradlew assembleRelease --no-daemon --max-workers=2 \
+            -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8" \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            --no-configuration-cache --stacktrace > "$RUNNER_TEMP/build.log" 2>&1
+          exit $?
+
+      - name: On failure, send full log to the private repo
+        if: steps.build.outcome == 'failure'
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
+        run: |
+          TAG="fail-$(date +%Y%m%d-%H%M%S)-run${{ github.run_number }}"
+          gh release create "$TAG" "$RUNNER_TEMP/build.log" --repo "$PRIVATE_REPO" \
+            --title "$TAG" --notes "build failed - open build.log" >/dev/null
+          echo "::error::Build failed. Full log: release $TAG in the private repo."
+          exit 1
+
+      - name: Send APK to the private repo release
+        env:
+          GH_TOKEN: ${{ secrets.PRIVATE_REPO_TOKEN }}
+          PRIVATE_REPO: ${{ secrets.PRIVATE_REPO }}
+        run: |
+          set -e
+          APK=app/build/outputs/apk/release/app-release.apk
+          test -f "$APK"
+          TAG="build-$(date +%Y%m%d-%H%M%S)-run${{ github.run_number }}"
+          cp "$APK" "$RUNNER_TEMP/TransformersDevastation-$TAG.apk"
+          gh release create "$TAG" "$RUNNER_TEMP/TransformersDevastation-$TAG.apk" --repo "$PRIVATE_REPO" \
+            --title "$TAG" --notes "" >/dev/null
+          echo "APK uploaded to the private repo (release $TAG)."
