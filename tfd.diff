@@ -1,0 +1,717 @@
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/build.gradle b/app/build.gradle
+--- a/app/build.gradle	2026-11-29 17:35:51.000000000 +0000
++++ b/app/build.gradle	2026-12-01 21:50:53.500490687 +0000
+@@ -216,13 +216,13 @@
+     }
+ 
+     defaultConfig {
+-        applicationId "com.winlator.cmod"
++        applicationId "com.treegecko.tfdevastation"
+         minSdkVersion 28
+         // We’re preserving Winlator’s request to keep targetSdkVersion at 28
+         targetSdkVersion 28
+ 
+         versionCode 67
+-        versionName "5.0"
++        versionName "5.0-tfd"
+ 
+         // Signed provenance for the Actions updater; local builds have no CI identity.
+         def ciBranch = System.getenv("GITHUB_REF_NAME") ?: ""
+@@ -260,12 +260,12 @@
+     }
+ 
+     signingConfigs {
+-        upstream {
+-            storeFile file(System.getenv("LUDASHI_KEYSTORE_PATH") ?: "missing-upstream-signing.p12")
+-            storeType "PKCS12"
+-            storePassword System.getenv("LUDASHI_STORE_PASSWORD") ?: ""
+-            keyAlias "upstream"
+-            keyPassword System.getenv("LUDASHI_STORE_PASSWORD") ?: ""
++        tfd {
++            // Provided by CI (see .github/workflows/build-private.yml). Absent locally -> debug key.
++            storeFile file(System.getenv("TFD_KEYSTORE_PATH") ?: "missing-tfd-signing.jks")
++            storePassword System.getenv("TFD_KEYSTORE_PASSWORD") ?: ""
++            keyAlias System.getenv("TFD_KEY_ALIAS") ?: ""
++            keyPassword System.getenv("TFD_KEYSTORE_PASSWORD") ?: ""
+         }
+     }
+ 
+@@ -276,7 +276,7 @@
+         }
+         release {
+             minifyEnabled false
+-            signingConfig signingConfigs.upstream
++            signingConfig System.getenv("TFD_KEYSTORE_PATH") ? signingConfigs.tfd : signingConfigs.debug
+             crunchPngs false
+         }
+     }
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/AndroidManifest.xml b/app/src/main/AndroidManifest.xml
+--- a/app/src/main/AndroidManifest.xml	2026-11-29 17:35:51.000000000 +0000
++++ b/app/src/main/AndroidManifest.xml	2026-12-01 21:50:53.497365765 +0000
+@@ -31,7 +31,7 @@
+     <application
+         android:name="com.winlator.cmod.WinlatorApplication"
+         android:localeConfig="@xml/locales_config"
+-        android:label="Winlator Ludashi"
++        android:label="@string/app_name"
+         android:icon="@mipmap/ic_launcher"
+         android:roundIcon="@mipmap/ic_launcher_round"
+         android:theme="@style/AppTheme"
+@@ -171,7 +171,7 @@
+ 
+         <provider
+             android:name="androidx.core.content.FileProvider"
+-            android:authorities="com.winlator.cmod.tileprovider"
++            android:authorities="${applicationId}.tileprovider"
+             android:exported="false"
+             android:grantUriPermissions="true">
+             <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/file_paths" />
+@@ -179,7 +179,7 @@
+ 
+         <provider
+             android:name=".core.WinlatorFilesProvider"
+-            android:authorities="com.winlator.cmod.core.WinlatorFilesProvider"
++            android:authorities="${applicationId}.core.WinlatorFilesProvider"
+             android:exported="true"
+             android:grantUriPermissions="true"
+             android:permission="android.permission.MANAGE_DOCUMENTS">
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/java/com/winlator/cmod/AutoBoot.java b/app/src/main/java/com/winlator/cmod/AutoBoot.java
+--- a/app/src/main/java/com/winlator/cmod/AutoBoot.java	1970-01-01 00:00:00.000000000 +0000
++++ b/app/src/main/java/com/winlator/cmod/AutoBoot.java	2026-12-01 21:50:43.597803626 +0000
+@@ -0,0 +1,313 @@
++package com.winlator.cmod;
++
++import android.app.Activity;
++import android.content.Context;
++import android.content.Intent;
++import android.content.SharedPreferences;
++import android.net.Uri;
++import android.os.Environment;
++import android.util.Log;
++import android.widget.Toast;
++
++import androidx.preference.PreferenceManager;
++
++import com.winlator.cmod.container.Container;
++import com.winlator.cmod.container.ContainerManager;
++import com.winlator.cmod.contents.AdrenotoolsManager;
++
++import java.io.File;
++import java.io.FileOutputStream;
++import java.io.InputStream;
++import java.io.PrintWriter;
++import java.util.ArrayList;
++import java.util.Locale;
++import java.util.regex.Matcher;
++import java.util.regex.Pattern;
++
++/**
++ * Single-game wrapper logic for TRANSFORMERS: Devastation.
++ * On app start (once per process) it prepares the first container
++ * (1600x720, dinput8 override, optional bundled Turnip driver), writes the game
++ * shortcut and launches it straight into XServerDisplayActivity.
++ *
++ * Game folder: /storage/emulated/0/TRANSFORMERS - Devastation/TransformersDevastation.exe
++ */
++public final class AutoBoot {
++    private static final String TAG = "AutoBoot";
++
++    public static final String PREF_ENABLED = "tfd_autoboot_enabled";
++    public static final String PREF_VERBOSE_LOGS = "tfd_verbose_logs";
++    private static final String PREF_ATTEMPTS = "tfd_boot_attempts";
++    private static final String PREF_LOGS_INIT = "tfd_logs_init_v1";
++    private static final String PREF_DRIVER_DONE = "tfd_driver_done_";
++
++    public static final String GAME_DIR = "TRANSFORMERS - Devastation";
++    public static final String GAME_EXE = "TransformersDevastation.exe";
++    public static final String SCREEN_SIZE = "1600x720";
++    public static final String SHORTCUT_NAME = "Transformers Devastation";
++    private static final String DLL_OVERRIDE = "dinput8=n,b";
++    private static final String DRIVER_ASSET_DIR = "tfd/driver";
++
++    private static boolean handled = false;
++
++    private AutoBoot() {}
++
++    public static File getGameExe() {
++        return new File(new File(Environment.getExternalStorageDirectory(), GAME_DIR), GAME_EXE);
++    }
++
++    public static boolean isEnabled(Context context) {
++        return PreferenceManager.getDefaultSharedPreferences(context).getBoolean(PREF_ENABLED, true);
++    }
++
++    public static void setEnabled(Context context, boolean enabled) {
++        PreferenceManager.getDefaultSharedPreferences(context).edit().putBoolean(PREF_ENABLED, enabled).apply();
++    }
++
++    public static boolean isVerboseLogs(Context context) {
++        return PreferenceManager.getDefaultSharedPreferences(context).getBoolean(PREF_VERBOSE_LOGS, false);
++    }
++
++    /** Turns Wine + Box64 debug logging on/off using the app's own preference keys. */
++    public static void setVerboseLogs(Context context, boolean enabled) {
++        PreferenceManager.getDefaultSharedPreferences(context).edit()
++                .putBoolean(PREF_VERBOSE_LOGS, enabled)
++                .putBoolean("enable_wine_debug", enabled)
++                .putBoolean("enable_box64_logs", enabled)
++                .putBoolean("enable_winlator_logs", true)
++                .apply();
++    }
++
++    /** Called from XServerDisplayActivity.onDestroy when the session ended normally. */
++    public static void markSessionEnded(Context context) {
++        PreferenceManager.getDefaultSharedPreferences(context).edit().putInt(PREF_ATTEMPTS, 0).apply();
++    }
++
++    /**
++     * Prepares the container and starts the game. Returns true when the game activity was started.
++     * Runs at most once per process so that backing out of the game lands in the normal UI.
++     */
++    public static boolean maybeLaunch(Activity activity, ContainerManager manager) {
++        if (handled) return false;
++        handled = true;
++
++        SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(activity);
++
++        // Logs on by default so "Share log" always has something useful.
++        if (!prefs.getBoolean(PREF_LOGS_INIT, false)) {
++            prefs.edit().putBoolean(PREF_LOGS_INIT, true).putBoolean("enable_winlator_logs", true).apply();
++        }
++
++        if (!isEnabled(activity)) return false;
++
++        int attempts = prefs.getInt(PREF_ATTEMPTS, 0);
++        if (attempts >= 2) {
++            prefs.edit().putInt(PREF_ATTEMPTS, 0).apply();
++            Toast.makeText(activity, "Autoboot skipped (last 2 sessions did not exit cleanly). Use the ⋮ menu → Share log.", Toast.LENGTH_LONG).show();
++            return false;
++        }
++
++        File exe = getGameExe();
++        if (!exe.isFile()) {
++            Toast.makeText(activity, "Game not found: " + exe.getPath() + "\n(or storage permission is missing)", Toast.LENGTH_LONG).show();
++            return false;
++        }
++
++        try {
++            ArrayList<Container> containers = manager.getContainers();
++            if (containers == null || containers.isEmpty()) {
++                Toast.makeText(activity, "No container yet. Finish setup first.", Toast.LENGTH_LONG).show();
++                return false;
++            }
++            Container container = containers.get(0);
++
++            prepareContainer(activity, container);
++            File desktopFile = writeShortcut(activity, container);
++
++            prefs.edit().putInt(PREF_ATTEMPTS, attempts + 1).apply();
++
++            Intent intent = new Intent(activity, XServerDisplayActivity.class);
++            intent.putExtra("container_id", container.id);
++            intent.putExtra("shortcut_path", desktopFile.getAbsolutePath());
++            intent.putExtra("shortcut_name", SHORTCUT_NAME);
++            activity.startActivity(intent);
++            return true;
++        } catch (Exception e) {
++            Log.e(TAG, "Autoboot failed", e);
++            Toast.makeText(activity, "Autoboot failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
++            return false;
++        }
++    }
++
++    /** Manual "Launch game" from the toolbar menu; ignores the once-per-process guard. */
++    public static void launchNow(Activity activity, ContainerManager manager) {
++        handled = false;
++        boolean wasEnabled = isEnabled(activity);
++        if (!wasEnabled) setEnabled(activity, true);
++        boolean started = maybeLaunch(activity, manager);
++        if (!wasEnabled) setEnabled(activity, false);
++        if (!started) handled = true;
++    }
++
++    private static void prepareContainer(Context context, Container container) {
++        boolean dirty = false;
++
++        if (!SCREEN_SIZE.equals(container.getScreenSize())) {
++            container.setScreenSize(SCREEN_SIZE);
++            dirty = true;
++        }
++
++        String env = container.getEnvVars() == null ? "" : container.getEnvVars().trim();
++        String newEnv = withDllOverride(env, DLL_OVERRIDE);
++        if (!newEnv.equals(env)) {
++            container.setEnvVars(newEnv);
++            dirty = true;
++        }
++
++        String driverId = installBundledDriver(context);
++        if (driverId != null) {
++            String config = container.getGraphicsDriverConfig();
++            if (config == null || config.isEmpty()) config = Container.DEFAULT_GRAPHICSDRIVERCONFIG;
++            String updated = withDriverVersion(config, driverId);
++            if (!updated.equals(container.getGraphicsDriverConfig())) {
++                container.setGraphicsDriverConfig(updated);
++                dirty = true;
++            }
++        }
++
++        if (dirty) container.saveData();
++    }
++
++    static String withDllOverride(String envVars, String override) {
++        String[] tokens = envVars.isEmpty() ? new String[0] : envVars.split(" +");
++        StringBuilder out = new StringBuilder();
++        boolean found = false;
++        for (String token : tokens) {
++            if (token.isEmpty()) continue;
++            if (token.startsWith("WINEDLLOVERRIDES=")) {
++                found = true;
++                String value = token.substring("WINEDLLOVERRIDES=".length());
++                if (!value.contains("dinput8=")) {
++                    value = value.isEmpty() ? override : value + ";" + override;
++                }
++                token = "WINEDLLOVERRIDES=" + value;
++            }
++            if (out.length() > 0) out.append(' ');
++            out.append(token);
++        }
++        if (!found) {
++            if (out.length() > 0) out.append(' ');
++            out.append("WINEDLLOVERRIDES=").append(override);
++        }
++        return out.toString();
++    }
++
++    static String withDriverVersion(String config, String driverId) {
++        Pattern p = Pattern.compile("(^|;)version=[^;]*");
++        Matcher m = p.matcher(config);
++        if (m.find()) {
++            return m.replaceFirst(Matcher.quoteReplacement(m.group(1) + "version=" + driverId));
++        }
++        return config + ";version=" + driverId;
++    }
++
++    /**
++     * Installs a Turnip zip placed at app/src/main/assets/tfd/driver/*.zip (if any).
++     * Returns the installed driver id, or null when there is nothing bundled.
++     */
++    private static String installBundledDriver(Context context) {
++        try {
++            String[] assets = context.getAssets().list(DRIVER_ASSET_DIR);
++            if (assets == null) return null;
++            AdrenotoolsManager manager = new AdrenotoolsManager(context);
++            SharedPreferences prefs = PreferenceManager.getDefaultSharedPreferences(context);
++            String chosen = null;
++
++            for (String asset : assets) {
++                if (!asset.toLowerCase(Locale.ROOT).endsWith(".zip")) continue;
++                String doneKey = PREF_DRIVER_DONE + asset;
++                String id = prefs.getString(doneKey, null);
++
++                if (id == null || !manager.enumarateInstalledDrivers().contains(id)) {
++                    File tmp = new File(context.getCacheDir(), "tfd_driver.zip");
++                    try (InputStream in = context.getAssets().open(DRIVER_ASSET_DIR + "/" + asset);
++                         FileOutputStream out = new FileOutputStream(tmp)) {
++                        byte[] buf = new byte[65536];
++                        int n;
++                        while ((n = in.read(buf)) != -1) out.write(buf, 0, n);
++                    }
++                    id = manager.installDriver(Uri.fromFile(tmp));
++                    tmp.delete();
++                    if (id == null || id.isEmpty()) {
++                        // "already installed" also lands here: pick the matching installed driver.
++                        id = null;
++                        String stem = asset.substring(0, asset.length() - 4).toLowerCase(Locale.ROOT);
++                        for (String installed : manager.enumarateInstalledDrivers()) {
++                            if (installed.toLowerCase(Locale.ROOT).contains("turnip")
++                                    && (installed.toLowerCase(Locale.ROOT).contains("4.5") || stem.contains(installed.toLowerCase(Locale.ROOT)))) {
++                                id = installed;
++                                break;
++                            }
++                        }
++                    }
++                    if (id != null) prefs.edit().putString(doneKey, id).apply();
++                }
++                if (id != null) chosen = id;
++            }
++            return chosen;
++        } catch (Exception e) {
++            Log.w(TAG, "Bundled driver install skipped", e);
++            return null;
++        }
++    }
++
++    private static File writeShortcut(Context context, Container container) throws Exception {
++        File imagefs = new File(context.getFilesDir(), "imagefs");
++        String imagefsPath = imagefs.getAbsolutePath();
++        String rootPath = container.getRootDir().getAbsolutePath();
++        String wineHome = rootPath.startsWith(imagefsPath)
++                ? rootPath.substring(imagefsPath.length())
++                : "/home/xuser";
++        String winePrefix = wineHome + "/.wine";
++
++        String driveLetter = ensureStorageDrive(container);
++        String winPath = driveLetter + ":\\" + GAME_DIR + "\\" + GAME_EXE;
++        // Matches StringUtils.unescape(): backslash -> 4x, space -> "\ ".
++        String escaped = winPath.replace("\\", "\\\\\\\\").replace(" ", "\\ ");
++
++        File desktopDir = container.getDesktopDir();
++        if (!desktopDir.exists()) desktopDir.mkdirs();
++        File desktopFile = new File(desktopDir, SHORTCUT_NAME + ".desktop");
++
++        try (PrintWriter w = new PrintWriter(desktopFile, "UTF-8")) {
++            w.println("[Desktop Entry]");
++            w.println("Name=" + SHORTCUT_NAME);
++            w.println("Exec=env WINEPREFIX=\"" + winePrefix + "\" wine " + escaped);
++            w.println("Type=Application");
++            w.println("container_id:" + container.id);
++        }
++        return desktopFile;
++    }
++
++    /** Returns the drive letter mapped to internal storage root, adding one if needed. */
++    private static String ensureStorageDrive(Container container) {
++        String root = Environment.getExternalStorageDirectory().getAbsolutePath();
++        String drives = container.getDrives() == null ? "" : container.getDrives();
++        // Format: "F:/storage/emulated/0D:/storage/emulated/0/Download"
++        Matcher m = Pattern.compile("([A-Z]):(.*?)(?=[A-Z]:/|$)").matcher(drives);
++        java.util.HashSet<String> used = new java.util.HashSet<>();
++        while (m.find()) {
++            used.add(m.group(1));
++            if (m.group(2).equals(root)) return m.group(1);
++        }
++        for (char c = 'F'; c <= 'Y'; c++) {
++            String letter = String.valueOf(c);
++            if (!used.contains(letter)) {
++                container.setDrives(drives + letter + ":" + root);
++                container.saveData();
++                return letter;
++            }
++        }
++        return "F";
++    }
++}
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/java/com/winlator/cmod/MainActivity.java b/app/src/main/java/com/winlator/cmod/MainActivity.java
+--- a/app/src/main/java/com/winlator/cmod/MainActivity.java	2026-11-29 17:35:51.000000000 +0000
++++ b/app/src/main/java/com/winlator/cmod/MainActivity.java	2026-12-01 21:50:43.597045373 +0000
+@@ -223,6 +223,7 @@
+             if (!ImageFsInstaller.installIfNeeded(this, () -> requestAppPermissions())) {
+                 if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED)
+                     startForegroundService(notificationService);
++                if (savedInstanceState == null) AutoBoot.maybeLaunch(this, containerManager);
+             }
+         }
+     }
+@@ -369,7 +370,39 @@
+     }
+ 
+     @Override
++    public boolean onCreateOptionsMenu(android.view.Menu menu) {
++        getMenuInflater().inflate(R.menu.tfd_toolbar_menu, menu);
++        return true;
++    }
++
++    @Override
++    public boolean onPrepareOptionsMenu(android.view.Menu menu) {
++        MenuItem autoboot = menu.findItem(R.id.tfd_menu_autoboot);
++        if (autoboot != null) autoboot.setChecked(AutoBoot.isEnabled(this));
++        MenuItem verbose = menu.findItem(R.id.tfd_menu_verbose_logs);
++        if (verbose != null) verbose.setChecked(AutoBoot.isVerboseLogs(this));
++        return super.onPrepareOptionsMenu(menu);
++    }
++
++    @Override
+     public boolean onOptionsItemSelected(MenuItem menuItem) {
++        int id = menuItem.getItemId();
++        if (id == R.id.tfd_menu_share_log) {
++            ShareLog.share(this);
++            return true;
++        } else if (id == R.id.tfd_menu_autoboot) {
++            AutoBoot.setEnabled(this, !menuItem.isChecked());
++            invalidateOptionsMenu();
++            return true;
++        } else if (id == R.id.tfd_menu_verbose_logs) {
++            AutoBoot.setVerboseLogs(this, !menuItem.isChecked());
++            invalidateOptionsMenu();
++            android.widget.Toast.makeText(this, !menuItem.isChecked() ? "Verbose logs ON (Wine + Box64)" : "Verbose logs OFF", android.widget.Toast.LENGTH_SHORT).show();
++            return true;
++        } else if (id == R.id.tfd_menu_launch_game) {
++            AutoBoot.launchNow(this, containerManager);
++            return true;
++        }
+         if (menuItem.getItemId() == android.R.id.home) {
+             Fragment current = getSupportFragmentManager().findFragmentById(R.id.FLFragmentContainer);
+             if (current instanceof com.winlator.cmod.steam.SteamGameDetailFragment
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/java/com/winlator/cmod/ShareLog.java b/app/src/main/java/com/winlator/cmod/ShareLog.java
+--- a/app/src/main/java/com/winlator/cmod/ShareLog.java	1970-01-01 00:00:00.000000000 +0000
++++ b/app/src/main/java/com/winlator/cmod/ShareLog.java	2026-12-01 21:52:45.976395305 +0000
+@@ -0,0 +1,154 @@
++package com.winlator.cmod;
++
++import android.app.Activity;
++import android.content.Intent;
++import android.content.pm.PackageInfo;
++import android.net.Uri;
++import android.os.Build;
++import android.os.Environment;
++import android.widget.Toast;
++
++import androidx.core.content.FileProvider;
++
++import com.winlator.cmod.container.Container;
++import com.winlator.cmod.container.ContainerManager;
++
++import java.io.BufferedReader;
++import java.io.File;
++import java.io.InputStreamReader;
++import java.io.RandomAccessFile;
++import java.io.FileOutputStream;
++import java.text.SimpleDateFormat;
++import java.util.Arrays;
++import java.util.Comparator;
++import java.util.Date;
++import java.util.Locale;
++import java.util.zip.ZipEntry;
++import java.util.zip.ZipOutputStream;
++
++/** Builds one zip with everything needed for troubleshooting and opens the share sheet. */
++public final class ShareLog {
++    private static final long MAX_FILE_BYTES = 4L * 1024 * 1024; // keep the tail of big logs
++    private static final int MAX_LOG_FILES = 6;
++
++    private ShareLog() {}
++
++    public static void share(Activity activity) {
++        Toast.makeText(activity, "Collecting logs…", Toast.LENGTH_SHORT).show();
++        new Thread(() -> {
++            try {
++                File zip = build(activity);
++                Uri uri = FileProvider.getUriForFile(activity, activity.getPackageName() + ".tileprovider", zip);
++                Intent send = new Intent(Intent.ACTION_SEND);
++                send.setType("application/zip");
++                send.putExtra(Intent.EXTRA_STREAM, uri);
++                send.putExtra(Intent.EXTRA_SUBJECT, "Transformers Devastation wrapper log");
++                send.putExtra(Intent.EXTRA_TEXT, "Log bundle: " + zip.getName());
++                send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
++                activity.runOnUiThread(() ->
++                        activity.startActivity(Intent.createChooser(send, "Share log")));
++            } catch (Exception e) {
++                activity.runOnUiThread(() ->
++                        Toast.makeText(activity, "Share log failed: " + e.getMessage(), Toast.LENGTH_LONG).show());
++            }
++        }, "ShareLog").start();
++    }
++
++    private static File build(Activity activity) throws Exception {
++        File base = activity.getExternalCacheDir() != null ? activity.getExternalCacheDir() : activity.getCacheDir();
++        File dir = new File(base, "share-logs");
++        if (!dir.exists()) dir.mkdirs();
++        File[] old = dir.listFiles();
++        if (old != null) for (File f : old) f.delete();
++
++        String stamp = new SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(new Date());
++        File zip = new File(dir, "TFD-log-" + stamp + ".zip");
++
++        try (ZipOutputStream out = new ZipOutputStream(new FileOutputStream(zip))) {
++            addText(out, "info.txt", buildInfo(activity));
++            addText(out, "logcat.txt", readLogcat());
++
++            File logsDir = new File(SettingsFragment.DEFAULT_WINLATOR_PATH, "logs");
++            File[] logs = logsDir.listFiles(File::isFile);
++            if (logs != null) {
++                Arrays.sort(logs, Comparator.comparingLong((File f) -> f.lastModified()).reversed());
++                for (int i = 0; i < Math.min(logs.length, MAX_LOG_FILES); i++) {
++                    addFileTail(out, "logs/" + logs[i].getName(), logs[i]);
++                }
++            }
++
++            ContainerManager manager = new ContainerManager(activity);
++            if (manager.getContainers() != null && !manager.getContainers().isEmpty()) {
++                Container c = manager.getContainers().get(0);
++                File cfg = c.getConfigFile();
++                if (cfg.isFile()) addFileTail(out, "container/config.json", cfg);
++                File desktop = new File(c.getDesktopDir(), AutoBoot.SHORTCUT_NAME + ".desktop");
++                if (desktop.isFile()) addFileTail(out, "container/shortcut.desktop", desktop);
++            }
++        }
++        return zip;
++    }
++
++    private static String buildInfo(Activity activity) {
++        StringBuilder sb = new StringBuilder();
++        try {
++            PackageInfo pi = activity.getPackageManager().getPackageInfo(activity.getPackageName(), 0);
++            sb.append("app: ").append(activity.getPackageName()).append(" v").append(pi.versionName).append('\n');
++        } catch (Exception ignored) {}
++        sb.append("time: ").append(new Date()).append('\n');
++        sb.append("device: ").append(Build.MANUFACTURER).append(' ').append(Build.MODEL).append(" (").append(Build.DEVICE).append(")\n");
++        if (Build.VERSION.SDK_INT >= 31)
++            sb.append("soc: ").append(Build.SOC_MANUFACTURER).append(' ').append(Build.SOC_MODEL).append('\n');
++        sb.append("android: ").append(Build.VERSION.RELEASE).append(" (SDK ").append(Build.VERSION.SDK_INT).append(")\n");
++        sb.append("abi: ").append(Arrays.toString(Build.SUPPORTED_ABIS)).append('\n');
++        sb.append("autoboot: ").append(AutoBoot.isEnabled(activity)).append('\n');
++        sb.append("verbose logs: ").append(AutoBoot.isVerboseLogs(activity)).append('\n');
++        File exe = AutoBoot.getGameExe();
++        sb.append("game exe: ").append(exe.getPath()).append(" exists=").append(exe.isFile()).append('\n');
++        File gameDir = exe.getParentFile();
++        File[] files = gameDir == null ? null : gameDir.listFiles();
++        if (files != null) {
++            sb.append("game folder:\n");
++            Arrays.sort(files);
++            for (File f : files) sb.append("  ").append(f.getName()).append(f.isDirectory() ? "/" : " (" + f.length() + ")").append('\n');
++        }
++        sb.append("all files access: ").append(Build.VERSION.SDK_INT < 30 || Environment.isExternalStorageManager()).append('\n');
++        return sb.toString();
++    }
++
++    private static String readLogcat() {
++        StringBuilder sb = new StringBuilder();
++        try {
++            Process p = new ProcessBuilder("logcat", "-d", "-v", "threadtime", "-t", "20000")
++                    .redirectErrorStream(true).start();
++            try (BufferedReader r = new BufferedReader(new InputStreamReader(p.getInputStream()))) {
++                String line;
++                while ((line = r.readLine()) != null) sb.append(line).append('\n');
++            }
++            p.waitFor();
++        } catch (Exception e) {
++            sb.append("logcat unavailable: ").append(e).append('\n');
++        }
++        return sb.toString();
++    }
++
++    private static void addText(ZipOutputStream out, String name, String text) throws Exception {
++        out.putNextEntry(new ZipEntry(name));
++        out.write(text.getBytes("UTF-8"));
++        out.closeEntry();
++    }
++
++    private static void addFileTail(ZipOutputStream out, String name, File file) {
++        try (RandomAccessFile raf = new RandomAccessFile(file, "r")) {
++            long len = raf.length();
++            long start = Math.max(0, len - MAX_FILE_BYTES);
++            raf.seek(start);
++            out.putNextEntry(new ZipEntry(name));
++            if (start > 0) out.write(("[... truncated, showing last " + MAX_FILE_BYTES + " bytes ...]\n").getBytes("UTF-8"));
++            byte[] buf = new byte[65536];
++            int n;
++            while ((n = raf.read(buf)) != -1) out.write(buf, 0, n);
++            out.closeEntry();
++        } catch (Exception ignored) {}
++    }
++}
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java
+--- a/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java	2026-11-29 17:35:51.000000000 +0000
++++ b/app/src/main/java/com/winlator/cmod/XServerDisplayActivity.java	2026-12-01 21:50:43.597623773 +0000
+@@ -1055,6 +1055,7 @@
+ 
+     @Override
+     protected void onDestroy() {
++        if (isFinishing()) AutoBoot.markSessionEnded(this);
+         NotificationManagerCompat.from(this).cancel(NOTIFICATION_ID);
+         runtimeStatusProbeStopped = true;
+         if (runtimeStatusProbeThread != null) runtimeStatusProbeThread.interrupt();
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/res/menu/tfd_toolbar_menu.xml b/app/src/main/res/menu/tfd_toolbar_menu.xml
+--- a/app/src/main/res/menu/tfd_toolbar_menu.xml	1970-01-01 00:00:00.000000000 +0000
++++ b/app/src/main/res/menu/tfd_toolbar_menu.xml	2026-12-01 21:50:43.602088815 +0000
+@@ -0,0 +1,22 @@
++<?xml version="1.0" encoding="utf-8"?>
++<menu xmlns:android="http://schemas.android.com/apk/res/android"
++    xmlns:app="http://schemas.android.com/apk/res-auto">
++    <item
++        android:id="@+id/tfd_menu_launch_game"
++        android:title="Launch game"
++        app:showAsAction="never" />
++    <item
++        android:id="@+id/tfd_menu_share_log"
++        android:title="Share log"
++        app:showAsAction="never" />
++    <item
++        android:id="@+id/tfd_menu_autoboot"
++        android:checkable="true"
++        android:title="Autoboot game on start"
++        app:showAsAction="never" />
++    <item
++        android:id="@+id/tfd_menu_verbose_logs"
++        android:checkable="true"
++        android:title="Verbose logs (Wine + Box64)"
++        app:showAsAction="never" />
++</menu>
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml	2026-11-29 17:35:51.000000000 +0000
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_launcher.xml	2026-12-01 21:51:20.755903165 +0000
+@@ -1,5 +1,5 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@color/ic_launcher_background"/>
+-    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+-</adaptive-icon>
+\ No newline at end of file
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_launcher_background"/>
++    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
++</adaptive-icon>
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/res/mipmap-anydpi-v26/ic_launcher_foreground.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_foreground.xml
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_launcher_foreground.xml	2026-11-29 17:35:51.000000000 +0000
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_foreground.xml	1970-01-01 00:00:00.000000000 +0000
+@@ -1,8 +0,0 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+-    <item
+-        android:width="66dp"
+-        android:height="66dp"
+-        android:gravity="center"
+-        android:drawable="@drawable/winlator_launcher_full" />
+-</layer-list>
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml
+--- a/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml	2026-11-29 17:35:51.000000000 +0000
++++ b/app/src/main/res/mipmap-anydpi-v26/ic_launcher_round.xml	2026-12-01 21:51:20.756032657 +0000
+@@ -1,5 +1,5 @@
+-<?xml version="1.0" encoding="utf-8"?>
+-<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
+-    <background android:drawable="@color/ic_launcher_background"/>
+-    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
+-</adaptive-icon>
+\ No newline at end of file
++<?xml version="1.0" encoding="utf-8"?>
++<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">
++    <background android:drawable="@mipmap/ic_launcher_background"/>
++    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>
++</adaptive-icon>
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/res/values/strings.xml b/app/src/main/res/values/strings.xml
+--- a/app/src/main/res/values/strings.xml	2026-11-29 17:35:51.000000000 +0000
++++ b/app/src/main/res/values/strings.xml	2026-12-01 21:50:53.498063633 +0000
+@@ -4,7 +4,7 @@
+     <!ENTITY TERMUX_X11_APP_NAME "Winlator:X11">
+     ]>
+ <resources>
+-    <string name="app_name">Winlator</string>
++    <string name="app_name">Transformers Devastation</string>
+     <string name="run">Run</string>
+     <string name="edit">Edit</string>
+     <string name="remove">Remove</string>
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/res/values-en/strings.xml b/app/src/main/res/values-en/strings.xml
+--- a/app/src/main/res/values-en/strings.xml	2026-11-29 17:35:51.000000000 +0000
++++ b/app/src/main/res/values-en/strings.xml	2026-12-01 21:50:53.498416352 +0000
+@@ -4,7 +4,7 @@
+     <!ENTITY TERMUX_X11_APP_NAME "Winlator:X11">
+     ]>
+ <resources>
+-    <string name="app_name">Winlator</string>
++    <string name="app_name">Transformers Devastation</string>
+     <string name="run">Run</string>
+     <string name="edit">Edit</string>
+     <string name="remove">Remove</string>
+diff -ruN '--exclude=*.png' '--exclude=Thumbs.db' a/app/src/main/res/xml/file_paths.xml b/app/src/main/res/xml/file_paths.xml
+--- a/app/src/main/res/xml/file_paths.xml	2026-11-29 17:35:51.000000000 +0000
++++ b/app/src/main/res/xml/file_paths.xml	2026-12-01 21:52:45.976630277 +0000
+@@ -1,5 +1,7 @@
+ <paths xmlns:android="http://schemas.android.com/apk/res/android">
+     <cache-path name="upstream_internal_updates" path="upstream-update/" />
+     <external-cache-path name="upstream_updates" path="upstream-update/" />
++    <external-cache-path name="share_logs" path="share-logs/" />
++    <cache-path name="share_logs_internal" path="share-logs/" />
+     <external-path name="external_files" path="." />
+ </paths>
