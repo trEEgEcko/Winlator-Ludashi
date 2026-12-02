@@ -109,16 +109,36 @@ jobs:
       - name: Download verified Gradle distribution
         run: bash .github/scripts/prepare-gradle.sh >/dev/null
 
-      - name: Build release APK (quiet)
+      - name: Build release APK (quiet, with mirror + retry)
         id: build
         continue-on-error: true
         run: |
           set +e
-          bash gradlew assembleRelease --no-daemon --max-workers=2 \
-            -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8" \
-            -Pkotlin.compiler.execution.strategy=in-process \
-            --no-configuration-cache --stacktrace > "$RUNNER_TEMP/build.log" 2>&1
-          exit $?
+          # Maven Central sometimes answers 429 to GitHub runners: add a mirror and retry.
+          mkdir -p "$HOME/.gradle/init.d"
+          cat > "$HOME/.gradle/init.d/mirror.gradle" <<'GRADLE'
+          def mirrorUrl = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          beforeSettings { settings ->
+              settings.pluginManagement.repositories { maven { name = 'CentralMirror'; url = mirrorUrl } }
+              settings.dependencyResolutionManagement.repositories { maven { name = 'CentralMirror'; url = mirrorUrl } }
+          }
+          allprojects {
+              buildscript.repositories { maven { name = 'CentralMirror'; url = mirrorUrl } }
+          }
+          GRADLE
+          rc=1
+          for i in 1 2 3 4; do
+            bash gradlew assembleRelease --no-daemon --max-workers=2 \
+              -Dorg.gradle.jvmargs="-Xmx3072m -XX:MaxMetaspaceSize=1024m -Dfile.encoding=UTF-8" \
+              -Pkotlin.compiler.execution.strategy=in-process \
+              --no-configuration-cache --stacktrace > "$RUNNER_TEMP/build.log" 2>&1
+            rc=$?
+            [ $rc -eq 0 ] && break
+            grep -qE "status code 429|Too Many Requests|Could not GET|Could not resolve|Read timed out|Connection reset" "$RUNNER_TEMP/build.log" || break
+            echo "Network error on attempt $i, retrying..."
+            sleep $((45 * i))
+          done
+          exit $rc
 
       - name: On failure, send full log to the private repo
         if: steps.build.outcome == 'failure'
